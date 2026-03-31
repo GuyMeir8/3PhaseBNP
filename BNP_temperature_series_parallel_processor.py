@@ -3,7 +3,7 @@ import numpy as np
 import time
 import datetime
 import os
-from typing import Tuple, Dict, Any, List
+from typing import Tuple, Dict, Any, List, Optional
 import itertools
 from joblib import Parallel, delayed
 
@@ -204,7 +204,7 @@ class BNPSeriesProcessor:
                         })
         return tasks
 
-    def get_suspect_points(self, df: pd.DataFrame) -> List[Tuple[float, float]]:
+    def get_suspect_points(self, df: pd.DataFrame) -> List[Dict[str, Any]]:
         """Identifies isolated anomalous points in the grid that may have failed to converge."""
         df_valid = df[(df["G_min"] < 1.0) & (~np.isinf(df["G_min"]))].copy()
         if df_valid.empty:
@@ -215,20 +215,34 @@ class BNPSeriesProcessor:
             idx = df_valid.groupby(["T", "xB_total"])["G_min"].idxmin()
             df_min = df_valid.loc[idx].copy()
             
-            def make_simple_label(row):
-                return f"{row['Geometry']}_{row['PhaseAlpha']}_{row['PhaseBeta']}_{row['HasSkin']}"
+            def make_comparison_label(row):
+                geo = row["Geometry"]
+                pa = str(row["PhaseAlpha"]).split("(")[0]
+                pb = str(row["PhaseBeta"]).split("(")[0]
+                return f"{geo}_{pa}_{pb}"
                 
-            df_min["label"] = df_min.apply(make_simple_label, axis=1)
+            df_min["comparison_label"] = df_min.apply(make_comparison_label, axis=1)
             
-            grid_label_df = df_min.pivot(index="T", columns="xB_total", values="label")
-            grid_label = grid_label_df.values
-            
-            grid_xb_df = df_min.pivot(index="T", columns="xB_total", values="xB_alpha")
-            grid_xb = grid_xb_df.values
+            # Pivot all columns needed for comparison and for reconstructing the config
+            pivot_cols = ["comparison_label", "xB_alpha", "xB_beta", "Geometry", "PhaseAlpha", "PhaseBeta", "HasSkin"]
+            grids = {}
+            for col in pivot_cols:
+                try:
+                    grids[col] = df_min.pivot(index="T", columns="xB_total", values=col)
+                except ValueError:
+                    grids[col] = df_min.pivot_table(index="T", columns="xB_total", values=col, aggfunc='first')
+
+            grid_label = grids["comparison_label"].values
+            grid_xba = grids["xB_alpha"].values
+            grid_xbb = grids["xB_beta"].values
+            grid_geo = grids["Geometry"].values
+            grid_pa = grids["PhaseAlpha"].values
+            grid_pb = grids["PhaseBeta"].values
+            grid_hs = grids["HasSkin"].values
             
             rows, cols = grid_label.shape
-            T_vals = grid_label_df.index.values
-            xB_vals = grid_label_df.columns.values
+            T_vals = grids["comparison_label"].index.values
+            xB_vals = grids["comparison_label"].columns.values
             
             suspects = []
             for r in range(rows):
@@ -236,11 +250,12 @@ class BNPSeriesProcessor:
                     val_label = grid_label[r, c]
                     if pd.isna(val_label): continue
                     
-                    matching_neighbors = 0
-                    valid_neighbors = 0
+                    neighbor_comparison_vals = []
+                    matching_neighbor_xba = []
+                    matching_neighbor_xbb = []
                     
-                    val_xb = grid_xb[r, c]
-                    neighbor_xbs = []
+                    val_xba = grid_xba[r, c]
+                    val_xbb = grid_xbb[r, c]
                     
                     for dr in [-1, 0, 1]:
                         for dc in [-1, 0, 1]:
@@ -249,59 +264,132 @@ class BNPSeriesProcessor:
                             if 0 <= nr < rows and 0 <= nc < cols:
                                 n_val_label = grid_label[nr, nc]
                                 if pd.notna(n_val_label):
-                                    valid_neighbors += 1
+                                    neighbor_comparison_vals.append(n_val_label)
                                     if n_val_label == val_label:
-                                        matching_neighbors += 1
+                                        n_val_xba = grid_xba[nr, nc]
+                                        if pd.notna(n_val_xba):
+                                            matching_neighbor_xba.append(n_val_xba)
+                                        n_val_xbb = grid_xbb[nr, nc]
+                                        if pd.notna(n_val_xbb):
+                                            matching_neighbor_xbb.append(n_val_xbb)
                                         
-                                        # ONLY append xB if it's the exact same phase geometry
-                                        n_val_xb = grid_xb[nr, nc]
-                                        if pd.notna(n_val_xb):
-                                            neighbor_xbs.append(n_val_xb)
-                                        
-                    is_edge = (r == 0) or (r == rows - 1) or (c == 0) or (c == cols - 1)
-                    limit = 0 if is_edge else 1
+                    if not neighbor_comparison_vals: continue
+                        
+                    valid_neighbors = len(neighbor_comparison_vals)
+                    neighbors_matching_self = neighbor_comparison_vals.count(val_label)
                     
+                    is_edge = (r == 0) or (r == rows - 1) or (c == 0) or (c == cols - 1)
                     is_suspect = False
                     
                     # Condition 1: Label completely disagrees with neighbors
-                    if valid_neighbors > 0 and matching_neighbors <= limit:
-                        is_suspect = True
-                    # Condition 2: Label matches, but the phase composition violently inverted
-                    elif len(neighbor_xbs) > 0:
-                        avg_xb = sum(neighbor_xbs) / len(neighbor_xbs)
-                        if abs(val_xb - avg_xb) > 0.4:
+                    if is_edge:
+                        if valid_neighbors > 0 and neighbors_matching_self <= int(0.4 * valid_neighbors):
                             is_suspect = True
+                    else:
+                        if neighbors_matching_self <= 2:
+                            is_suspect = True
+                    
+                    # Condition 2: Label matches, but the phase composition jumped
+                    if not is_suspect:
+                        for n_xba in matching_neighbor_xba:
+                            if pd.notna(val_xba) and abs(val_xba - n_xba) > 0.2:
+                                is_suspect = True
+                                break
+                        if not is_suspect:
+                            for n_xbb in matching_neighbor_xbb:
+                                if pd.notna(val_xbb) and abs(val_xbb - n_xbb) > 0.2:
+                                    is_suspect = True
+                                    break
                             
                     if is_suspect:
-                        suspects.append((T_vals[r], xB_vals[c]))
+                        # Get current config
+                        current_config = {
+                            'geometry': grid_geo[r, c],
+                            'phases': (grid_pa[r, c], grid_pb[r, c]),
+                            'has_skin': bool(grid_hs[r, c])
+                        }
+
+                        # Find majority neighbor config
+                        from collections import Counter
+                        counts = Counter(neighbor_comparison_vals)
+                        most_common_comparison_label, _ = counts.most_common(1)[0]
+                        
+                        majority_config = None
+                        for dr_find in [-1, 0, 1]:
+                            for dc_find in [-1, 0, 1]:
+                                if dr_find == 0 and dc_find == 0: continue
+                                nr_find, nc_find = r + dr_find, c + dc_find
+                                if 0 <= nr_find < rows and 0 <= nc_find < cols:
+                                    if grids["comparison_label"].values[nr_find, nc_find] == most_common_comparison_label:
+                                        majority_config = {
+                                            'geometry': grid_geo[nr_find, nc_find],
+                                            'phases': (grid_pa[nr_find, nc_find], grid_pb[nr_find, nc_find]),
+                                            'has_skin': bool(grid_hs[nr_find, nc_find])
+                                        }
+                                        break
+                            if majority_config: break
+                        
+                        if majority_config and current_config != majority_config:
+                            suspects.append({'T': T_vals[r], 'xB_total': xB_vals[c],
+                                             'current_config': current_config, 'majority_config': majority_config})
                         
             return suspects
         except Exception as e:
             print(f"Warning: Inspector encountered an issue during speckle detection: {e}")
             return []
 
-    def generate_patch_tasks_for_n(self, n_total: float, suspect_points: List[Tuple[float, float]]) -> List[Dict[str, Any]]:
-        """Generates exhaustive search tasks specifically for suspect points."""
-        tasks = []
-        geometries = self.config.geometries
-        phase_pairs = list(itertools.product(self.config.phases, repeat=2))
-        skin_options = [False, True]
+    def generate_patch_tasks_for_n(self, n_total: float, points: List[Tuple[float, float]], filters: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """Generates exhaustive search tasks specifically for a list of points, with optional filters."""
+        if filters is None:
+            filters = {}
 
-        for T_susp, xB_susp in suspect_points:
-            for geo in geometries:
-                for phases in phase_pairs:
-                    for has_skin in skin_options:
+        tasks = []
+        
+        # Determine which configurations to generate based on filters. If no filters, generate all.
+        gen_geometries = filters.get('geometries', list(self.config.geometries) + ["SinglePhase"])
+        gen_phase_pairs = filters.get('phase_pairs', list(itertools.product(self.config.phases, repeat=2)))
+        gen_skin_options = filters.get('skin_options', [False, True])
+        gen_single_phases = filters.get('single_phases', self.config.phases)
+
+        for T_point, xB_point in points:
+            # 1. Single Phase Tasks
+            if "SinglePhase" in gen_geometries:
+                for phase in self.config.phases:
+                    if phase in gen_single_phases:
+                        tasks.append({
+                            'task_type': 'SinglePhase',
+                            'temperatures': [T_point],
+                            'xB_total': xB_point,
+                            'n_total': n_total,
+                            'config': self.config,
+                            'phase': phase
+                        })
+
+            # 2. Multi Phase Tasks
+            for geo in self.config.geometries:
+                if geo not in gen_geometries:
+                    continue
+                for phases_tuple in list(itertools.product(self.config.phases, repeat=2)):
+                    phases = tuple(phases_tuple)
+                    # Check if the tuple is in the list of allowed pairs
+                    if not any(tuple(p) == phases for p in gen_phase_pairs):
+                        continue
+                    for has_skin in [False, True]:
+                        if has_skin not in gen_skin_options:
+                            continue
+                            
+                        # Existing rules for valid configurations
                         if geo == "Janus" and phases[0] > phases[1]: continue
                         if abs(n_total - 1.0) < 1e-9:
                             if has_skin: continue
-                            if geo != "Janus": continue
+                            if geo != "Core Shell": continue
                             if phases == ("Liquid", "Liquid"): continue
                             if phases[0] > phases[1]: continue
-
+                        
                         tasks.append({
                             'task_type': 'MultiPhase',
-                            'temperatures': [T_susp], # A single element list triggers a heavy exhaustive search (no warm-start)
-                            'xB_total': xB_susp,
+                            'temperatures': [T_point],
+                            'xB_total': xB_point,
                             'n_total': n_total,
                             'config': self.config,
                             'geometry': geo,
@@ -309,6 +397,268 @@ class BNPSeriesProcessor:
                             'has_skin': has_skin
                         })
         return tasks
+
+    def generate_autofix_tasks(self, n_total: float, suspect_details: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Generates targeted recalculation tasks for suspect points."""
+        tasks = []
+        seen_tasks = set()
+
+        def create_task(T, xB, config_dict):
+            geo = config_dict['geometry']
+            phases = config_dict['phases']
+            has_skin = config_dict['has_skin']
+
+            if geo == 'SinglePhase':
+                task = {
+                    'task_type': 'SinglePhase', 'temperatures': [T], 'xB_total': xB,
+                    'n_total': n_total, 'config': self.config, 'phase': phases[0]
+                }
+                task_id = ('SinglePhase', T, xB, n_total, phases[0])
+            else:
+                task = {
+                    'task_type': 'MultiPhase', 'temperatures': [T], 'xB_total': xB,
+                    'n_total': n_total, 'config': self.config, 'geometry': geo,
+                    'phases': phases, 'has_skin': has_skin
+                }
+                task_id = ('MultiPhase', T, xB, n_total, geo, phases[0], phases[1], has_skin)
+            
+            return task, task_id
+
+        for suspect in suspect_details:
+            T = suspect['T']
+            xB = suspect['xB_total']
+
+            # Task 1: Recalculate the current (suspect) configuration
+            task1, id1 = create_task(T, xB, suspect['current_config'])
+            if id1 not in seen_tasks:
+                tasks.append(task1)
+                seen_tasks.add(id1)
+
+            # Task 2: Recalculate the majority neighbor's configuration
+            task2, id2 = create_task(T, xB, suspect['majority_config'])
+            if id2 not in seen_tasks:
+                tasks.append(task2)
+                seen_tasks.add(id2)
+        
+        return tasks
+
+    def run_patch_on_file(self, # type: ignore
+                      filepath: str,
+                      areas_to_patch: List[Dict[str, Any]],
+                      n_jobs: int = -1,
+                      auto_show: bool = True):
+        """
+        Runs an exhaustive search on specific areas for an existing results file and updates it.
+
+        Args:
+            filepath: Path to the CSV file to be patched.
+            areas_to_patch: A list of dictionaries, each defining a rectangular area and
+                            optional filters for calculations.
+            n_jobs: Number of parallel jobs.
+            auto_show: Whether to show the plot automatically after patching.
+        """
+        print(f"--- Starting Area Patch Run on {filepath} ---")
+        if not os.path.exists(filepath):
+            print(f"Error: File not found at {filepath}")
+            return
+
+        try:
+            df_original = pd.read_csv(filepath)
+        except Exception as e:
+            print(f"Error reading CSV file: {e}")
+            return
+
+        # Infer n_total from the file, as it's assumed to contain only one.
+        n_total_values = df_original['n_total'].unique()
+        if len(n_total_values) == 0:
+            print("Error: No 'n_total' values found in the file.")
+            return
+        if len(n_total_values) > 1:
+            print(f"Warning: Multiple n_total values found: {n_total_values}. Using the first one: {n_total_values[0]}")
+        n_total = n_total_values[0]
+        print(f"Inferred n_total = {n_total} from file.")
+
+        all_patch_tasks = []
+        all_points_to_recalculate = set()
+
+        # Generate tasks for each defined area, applying specific filters.
+        all_grid_points = df_original[['T', 'xB_total']].drop_duplicates().to_records(index=False)
+
+        for area in areas_to_patch:
+            t_min, t_max = area.get('T_range', (-np.inf, np.inf))
+            xb_min, xb_max = area.get('xB_range', (-np.inf, np.inf))
+            
+            points_in_area = []
+            for T, xB in all_grid_points: # Use a pre-queried list of unique points
+                if t_min <= T <= t_max and xb_min <= xB <= xb_max:
+                    points_in_area.append((T, xB))
+            
+            if not points_in_area:
+                continue
+
+            all_points_to_recalculate.update(points_in_area)
+            
+            filters = area.get('filters')
+            
+            patch_tasks_for_area = self.generate_patch_tasks_for_n(
+                n_total, 
+                points_in_area, 
+                filters=filters
+            )
+            all_patch_tasks.extend(patch_tasks_for_area)
+
+        # De-duplicate tasks. This is important if areas overlap.
+        unique_tasks = []
+        seen_tasks = set()
+        for task in all_patch_tasks:
+            task_id_parts = [
+                task['task_type'], task['temperatures'][0], task['xB_total'], task['n_total'],
+            ]
+            if task['task_type'] == 'SinglePhase':
+                task_id_parts.append(task['phase'])
+            else:
+                task_id_parts.extend([
+                    task['geometry'], task['phases'][0], task['phases'][1], task['has_skin']
+                ])
+            
+            task_id = tuple(task_id_parts)
+            if task_id not in seen_tasks:
+                unique_tasks.append(task)
+                seen_tasks.add(task_id)
+        
+        patch_tasks = unique_tasks
+
+        # Call the shared execution logic
+        self._execute_patch_and_update_file(df_original, patch_tasks, filepath, n_jobs)
+
+    def run_speckle_autofix_on_file(self,
+                                  filepath: str,
+                                  n_jobs: int = -1,
+                                  auto_show: bool = True):
+        """
+        Loads a file, automatically detects speckles/anomalies, and runs an
+        exhaustive recalculation on just those points, updating the file.
+        """
+        print(f"--- Starting Speckle Autofix Run on {filepath} ---")
+        if not os.path.exists(filepath):
+            print(f"Error: File not found at {filepath}")
+            return
+
+        try:
+            df_original = pd.read_csv(filepath)
+        except Exception as e:
+            print(f"Error reading CSV file: {e}")
+            return
+
+        # Infer n_total from the file
+        n_total_values = df_original['n_total'].unique()
+        if len(n_total_values) == 0:
+            print("Error: No 'n_total' values found in the file.")
+            return
+        if len(n_total_values) > 1:
+            print(f"Warning: Multiple n_total values found: {n_total_values}. Using the first one: {n_total_values[0]}")
+        n_total = n_total_values[0]
+        print(f"Inferred n_total = {n_total} from file.")
+
+        # Automatically find suspect points
+        suspect_details = self.get_suspect_points(df_original)
+        if not suspect_details:
+            print("Inspector found no suspect points to fix. Exiting.")
+            return
+        
+        print(f"Inspector found {len(suspect_details)} suspect points. Queueing targeted deep search...")
+        # Run a targeted search on only the suspect and majority-neighbor configs
+        patch_tasks = self.generate_autofix_tasks(n_total, suspect_details)
+
+        # Call the shared execution logic
+        self._execute_patch_and_update_file(df_original, patch_tasks, filepath, n_jobs)
+
+    def _execute_patch_and_update_file(self,
+                                     df_original: pd.DataFrame,
+                                     patch_tasks: List[Dict[str, Any]],
+                                     filepath: str,
+                                     n_jobs: int = -1):
+        """
+        Private helper to execute a list of patch tasks with checkpointing,
+        merge the results with an original dataframe, and save the updated file.
+        """
+        if not patch_tasks:
+            print("No tasks to execute. No changes made.")
+            return
+            
+        patch_checkpoint_filepath = filepath.replace(".csv", "_patch_checkpoint.csv")
+        if os.path.exists(patch_checkpoint_filepath):
+            os.remove(patch_checkpoint_filepath)
+            print(f"Removed old patch checkpoint file: {patch_checkpoint_filepath}")
+            
+        print(f"Queueing {len(patch_tasks)} deep search tasks...")
+        start_time = time.time()
+        
+        save_frequency = 100
+        print(f"  Processing tasks continuously (saving checkpoint every {save_frequency} tasks)...")
+        
+        results_generator = Parallel(n_jobs=n_jobs, verbose=5, return_as="generator_unordered")(
+            delayed(process_temperature_series_task)(task) for task in patch_tasks
+        )
+        
+        tasks_completed = 0
+        pending_results = []
+        
+        for task_result in results_generator:
+            pending_results.extend(task_result)
+            tasks_completed += 1
+        
+            if tasks_completed % save_frequency == 0:
+                if pending_results:
+                    df_batch = pd.DataFrame(pending_results)
+                    header = not os.path.exists(patch_checkpoint_filepath)
+                    df_batch.to_csv(patch_checkpoint_filepath, mode='a', header=header, index=False)
+                    pending_results = []
+                print(f"    [Patch Checkpoint] Safely wrote progress to disk (Task {tasks_completed})...")
+        
+        if pending_results:
+            df_batch = pd.DataFrame(pending_results)
+            header = not os.path.exists(patch_checkpoint_filepath)
+            df_batch.to_csv(patch_checkpoint_filepath, mode='a', header=header, index=False)
+        
+        end_time = time.time()
+        duration = str(datetime.timedelta(seconds=end_time - start_time))
+        print(f"Recalculations completed in {duration}.")
+        
+        if not os.path.exists(patch_checkpoint_filepath):
+            print("No valid patch results were generated.")
+            print("\nNo changes made to the file.")
+            return
+        
+        df_patch = pd.read_csv(patch_checkpoint_filepath)
+        try:
+            os.remove(patch_checkpoint_filepath)
+        except Exception as e:
+            print(f"Warning: Could not remove patch checkpoint file: {e}")
+        
+        df_combined = pd.concat([df_original, df_patch], ignore_index=True)
+        
+        # Standardize the naming before deduplication so old and new data match exactly
+        df_combined["Geometry"] = df_combined["Geometry"].replace({"Core Shell": "Core_Shell"})
+        
+        # Define the unique key for a single calculation configuration
+        config_cols = ["T", "xB_total", "n_total", "Geometry", "PhaseAlpha", "PhaseBeta", "HasSkin"]
+    
+        # Sort by G_min so that the best result for each configuration comes first
+        df_combined = df_combined.sort_values(by=config_cols + ["G_min"])
+    
+        # Drop duplicates, keeping only the first occurrence (which has the lowest G_min)
+        df_updated = df_combined.drop_duplicates(subset=config_cols, keep='first')
+        
+        print(f"Run complete. Total rows now: {len(df_updated)}")
+        
+        # Save the updated dataframe back to the original file path, creating a backup first.
+        backup_filepath = filepath.replace(".csv", f"_backup_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}.csv")
+        os.rename(filepath, backup_filepath)
+        print(f"\nOriginal file backed up to {backup_filepath}")
+        
+        df_updated.to_csv(filepath, index=False)
+        print(f"Updated file saved to {filepath}")
 
     def run(self, n_jobs: int = -1, auto_show: bool = True):
         """
@@ -467,10 +817,77 @@ class BNPSeriesProcessor:
             print(f"Warning: Could not open plots. Error: {e}")
         
 if __name__ == "__main__":
-    # Select Configuration
-    # config = standard_configuration
-    config = low_res_configuration
-
+    # --- USER-DEFINED SECTION ---
     
-    processor = BNPSeriesProcessor(config)
-    processor.run()
+    # Select the run mode: "FULL_SIM", "PATCH", or "AUTOFIX"
+    RUN_MODE = "AUTOFIX"
+
+    # --- FULL SIMULATION CONFIGURATION ---
+    # Used if RUN_MODE is "FULL_SIM".
+    # config = standard_configuration
+    full_run_config = low_res_configuration
+
+    # --- PATCHING CONFIGURATION ---
+    # Used if RUN_MODE is "PATCH" or "AUTOFIX".
+    
+    # 1. Specify the file to patch.
+    # Example: FILE_TO_PATCH = "Results/3Phase_LowRes_20231027_103000.csv"
+    FILE_TO_MODIFY = "C:\\Users\\megu\\Documents\\VSCode 3 Phase 3D BNP\\Results worth saving\\n5e-17.csv" # <-- CHANGE THIS
+
+    # --- PATCHING-SPECIFIC CONFIGURATION ---
+    # Used only if RUN_MODE is "PATCH".
+    AREAS_TO_PATCH = [
+        {
+            # In this area, only calculate Core-Shell, Liquid-Liquid, with no skin.
+            'T_range': (750.0, 850.0),
+            'xB_range': (0.25, 0.35),
+            'filters': {
+                'geometries': ['Core Shell'],
+                'phase_pairs': [('Liquid', 'Liquid')],
+                'skin_options': [False]
+            }
+        },
+        {
+            # In this area, only calculate Single Phase Liquid.
+            'T_range': (1200.0, 1400.0),
+            'xB_range': (0.0, 1.0),
+            'filters': {
+                'geometries': ['SinglePhase'],
+                'single_phases': ['Liquid']
+            }
+        },
+        {   # This area will run a full exhaustive search because no 'filters' key is provided.
+            'T_range': (900.0, 1000.0),
+            'xB_range': (0.70, 0.80)
+        }
+    ]
+
+    # --- EXECUTION ---
+    if RUN_MODE == "FULL_SIM":
+        processor = BNPSeriesProcessor(full_run_config)
+        processor.run()
+    elif RUN_MODE == "PATCH":
+        patch_config = ThreePhaseConfiguration(base_file_name="patch_run")
+        processor = BNPSeriesProcessor(patch_config)
+        
+        if FILE_TO_MODIFY and "YYYYMMDD" not in FILE_TO_MODIFY:
+             processor.run_patch_on_file(
+                filepath=FILE_TO_MODIFY,
+                areas_to_patch=AREAS_TO_PATCH
+            )
+        else:
+            print("\n--- PATCH MODE ---")
+            print("Please edit the script to set RUN_MODE = 'PATCH'")
+            print("and provide a valid FILE_TO_MODIFY path.")
+    elif RUN_MODE == "AUTOFIX":
+        patch_config = ThreePhaseConfiguration(base_file_name="autofix_run")
+        processor = BNPSeriesProcessor(patch_config)
+        
+        if FILE_TO_MODIFY and "YYYYMMDD" not in FILE_TO_MODIFY:
+             processor.run_speckle_autofix_on_file(
+                filepath=FILE_TO_MODIFY
+            )
+        else:
+            print("\n--- AUTOFIX MODE ---")
+            print("Please edit the script to set RUN_MODE = 'AUTOFIX'")
+            print("and provide a valid FILE_TO_MODIFY path.")
