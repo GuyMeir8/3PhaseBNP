@@ -132,12 +132,15 @@ class PhaseDiagramPlotting3Phase:
                 skin_colors = np.where(df_skin["xB_skin"] < 0.5, self.COLORS["Skin_A"], self.COLORS["Skin_B"])
                 plt.scatter(df_skin["xB_total"], df_skin["T"], facecolors='none', edgecolors=skin_colors, s=base_size, linewidths=0.5, zorder=10)
                     
-            title = f"Phase Diagram (n={n:.1e})"
+            title = f"AgCu Phase Diagram (n = {n:.1e})" # ≈
             if self.plot_title_suffix:
                 title += f" {self.plot_title_suffix}"
-            plt.title(title)
-            plt.xlabel("xB_total (Composition)")
-            plt.ylabel("Temperature [K]")
+            plt.title(title, fontsize=16)
+            plt.xlabel("x_Cu_total (Composition)", fontsize=14)
+            plt.ylabel("Temperature [K]", fontsize=14)
+            plt.xticks(fontsize=12)
+            plt.yticks(fontsize=12)
+            # plt.ylim(top=1300)
             
             # Custom Legend
             legend_elements = [
@@ -147,8 +150,6 @@ class PhaseDiagramPlotting3Phase:
                 Patch(facecolor=self.COLORS['Beta_FCC'], label='Beta (Shell/Back): FCC'),
                 Patch(facecolor=self.COLORS['Alpha_Liquid'], label='Alpha (Core/Seg): Liquid'),
                 Patch(facecolor=self.COLORS['Beta_Liquid'], label='Beta (Shell/Back): Liquid'),
-                Line2D([0], [0], marker='o', color='w', label='Skin A (Ni-rich)', markerfacecolor='none', markeredgecolor=self.COLORS['Skin_A'], markeredgewidth=0.5, markersize=10),
-                Line2D([0], [0], marker='o', color='w', label='Skin B (Cu-rich)', markerfacecolor='none', markeredgecolor=self.COLORS['Skin_B'], markeredgewidth=0.5, markersize=10),
                 Line2D([0], [0], marker=self._create_segment_marker(0.3), color='w', label='Janus: Alpha (Segment) / Beta (Back)', markerfacecolor='gray', markeredgecolor='black', markersize=12),
             ]
             
