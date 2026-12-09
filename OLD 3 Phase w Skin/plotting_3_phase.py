@@ -432,9 +432,9 @@ class PhaseDiagramPlotting3Phase:
                 Patch(facecolor=self.COLORS['Alpha_Liquid'], label='Alpha (Core/Seg): Liquid'),
                 Patch(facecolor=self.COLORS['Beta_Liquid'], label='Beta (Shell/Back): Liquid'),
 
-                Line2D([0], [0], marker='o', color='w', label='Skin A (Ag-rich)',
+                Line2D([0], [0], marker='o', color='w', label='FCC Skin',
                        markerfacecolor='white', markeredgecolor=self.COLORS['Skin_A'], markeredgewidth=0.5, markersize=10),
-                Line2D([0], [0], marker='o', color='w', label='Skin B (Cu-rich)',
+                Line2D([0], [0], marker='o', color='w', label='Liquid Skin',
                        markerfacecolor='white', markeredgecolor=self.COLORS['Skin_B'], markeredgewidth=0.5, markersize=10),
                 Line2D([0], [0], marker=self._create_segment_marker(0.3), color='w', label='Janus: Alpha (Segment) / Beta (Back)',
                        markerfacecolor='gray', markeredgecolor='black', markersize=12),
@@ -476,19 +476,25 @@ class PhaseDiagramPlotting3Phase:
         has_skin = df["HasSkin"]
         
         if has_skin.any():
-            # Use a fixed width for the skin outline to avoid visual overflow
-            # 1.5 is a reasonable thickness for the base_size of 35
             FIXED_WIDTH = 0.5
 
-            # Skin A (Red)
-            mask_a = has_skin & (df["xB_skin"] < 0.5)
-            edge_colors[mask_a] = self.COLORS["Skin_A"]
-            line_widths[mask_a] = FIXED_WIDTH
-            
-            # Skin B (Blue)
-            mask_b = has_skin & (df["xB_skin"] >= 0.5)
-            edge_colors[mask_b] = self.COLORS["Skin_B"]
-            line_widths[mask_b] = FIXED_WIDTH
+            phase_series = pd.Series([None] * len(df), index=df.index)
+            if "PhaseBeta" in df.columns:
+                phase_series = df["PhaseBeta"]
+            if "PhaseAlpha" in df.columns:
+                phase_series = phase_series.fillna(df["PhaseAlpha"])
+
+            phase_names = phase_series.astype(str).str.strip()
+            phase_names = phase_names.replace({'nan': np.nan})
+
+            mask_fcc = has_skin & (phase_names == "FCC")
+            mask_liquid = has_skin & (phase_names == "Liquid")
+
+            edge_colors[mask_fcc] = self.COLORS["Skin_A"]
+            line_widths[mask_fcc] = FIXED_WIDTH
+
+            edge_colors[mask_liquid] = self.COLORS["Skin_B"]
+            line_widths[mask_liquid] = FIXED_WIDTH
             
         return edge_colors, line_widths
 

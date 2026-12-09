@@ -4,10 +4,10 @@ Results_worth_saving/*.csv
 **/Results/**/*.csv
 **/Results*/**/*.csv
 *.pdf
+*.zip
 
 # Ignore Google Drive temporary sync folders
 .tmp.driveupload/
 
 # Ignore local raw data and copied-from-other-computer directories
-CodeCopyPastedFromOtherComputer/
 RawDataForResults/

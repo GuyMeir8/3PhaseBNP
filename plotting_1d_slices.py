@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import filedialog
 
 class PhaseSlicePlotter:
-    def __init__(self, file_name, independent_var, constant_val, n_total=None, save_dir="Results", show_transitions=True):
+    def __init__(self, file_name, independent_var, constant_val, n_total=None, save_dir="Results", show_transitions=True, material_a=None, material_b=None):
         """
         Generates 1D slice plots of phase fractions and compositions.
         Expects a PRE-CLEANED csv file. Does no data manipulation.
@@ -17,6 +17,9 @@ class PhaseSlicePlotter:
         self.constant_val = constant_val
         self.save_dir = save_dir
         self.show_transitions = show_transitions
+        self.material_a = str(material_a).strip() if material_a else "A"
+        self.material_b = str(material_b).strip() if material_b else "B"
+        self.composition_label = f"x_{self.material_b}"
         
         self.df = pd.read_csv(file_name)
         
@@ -53,14 +56,14 @@ class PhaseSlicePlotter:
             self.x_col = 'T'
             self.const_col = 'xB_total'
             self._filter_to_constant()
-            self.title_prefix = f"Isopleth (xB_total = {self.constant_val})"
+            self.title_prefix = f"{self.material_a}-{self.material_b}: Isopleth (xB_total = {self.constant_val})"
             self.x_label = "Temperature [K]"
         elif self.independent_var in ['composition', 'xb', 'xb_total']:
             self.x_col = 'xB_total'
             self.const_col = 'T'
             self._filter_to_constant()
-            self.title_prefix = f"Isotherm (T = {self.constant_val} K)"
-            self.x_label = "Composition (xB_total)"
+            self.title_prefix = f"{self.material_a}-{self.material_b}: Isotherm (T = {self.constant_val} K)"
+            self.x_label = f"Composition ({self.composition_label})"
         else:
             raise ValueError("independent_var must be 'temperature' or 'composition'")
             
@@ -114,29 +117,35 @@ class PhaseSlicePlotter:
             print("No data available to plot for these parameters.")
             return
             
-        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10), sharex=True)
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 9), sharex=True)
         x = self.df_plot[self.x_col].values
+        label_fontsize = 14
+        tick_fontsize = 12
+        title_fontsize = 16
         
         # --- Top Plot: Phase Fractions ---
         ax1.plot(x, self.df_plot['f_alpha'], label='n_alpha / n_total', color='#2ca02c', linewidth=2.5, marker='o', markersize=4)
         ax1.plot(x, self.df_plot['f_beta'], label='n_beta / n_total', color='#1f77b4', linewidth=2.5, marker='s', markersize=4)
         ax1.plot(x, self.df_plot['f_skin'], label='n_skin / n_total', color='#d62728', linewidth=2.5, marker='^', markersize=4)
         
-        ax1.set_ylabel("Mole Fraction")
-        ax1.set_title(f"{self.title_prefix}, n = {self.n_total:.1e}\nPhase Fractions", fontsize=14, pad=15)
-        ax1.legend(loc='center left', bbox_to_anchor=(1.0, 0.5))
+        ax1.set_ylabel("Mole Fraction", fontsize=label_fontsize)
+        ax1.set_xlabel(self.x_label, fontsize=label_fontsize)
+        ax1.set_title(f"{self.title_prefix}, n = {self.n_total:.1e}\nPhase Fractions", fontsize=title_fontsize, pad=15)
+        ax1.legend(loc='center left', bbox_to_anchor=(1.0, 0.5), fontsize=label_fontsize)
+        ax1.tick_params(axis='both', labelsize=tick_fontsize)
         ax1.grid(True, linestyle='--', alpha=0.6)
         ax1.set_ylim(-0.05, 1.05)
         
         # --- Bottom Plot: Compositions ---
-        ax2.plot(x, self.df_plot['xB_alpha'], label='xB_alpha', color='#2ca02c', linewidth=2, marker='o', markersize=5)
-        ax2.plot(x, self.df_plot['xB_beta'], label='xB_beta', color='#1f77b4', linewidth=2, marker='s', markersize=5)
-        ax2.plot(x, self.df_plot['xB_skin'], label='xB_skin', color='#d62728', linewidth=2, marker='^', markersize=5)
+        ax2.plot(x, self.df_plot['xB_alpha'], label=f'{self.composition_label}_alpha', color='#2ca02c', linewidth=2, marker='o', markersize=5)
+        ax2.plot(x, self.df_plot['xB_beta'], label=f'{self.composition_label}_beta', color='#1f77b4', linewidth=2, marker='s', markersize=5)
+        ax2.plot(x, self.df_plot['xB_skin'], label=f'{self.composition_label}_skin', color='#d62728', linewidth=2, marker='^', markersize=5)
         
-        ax2.set_xlabel(self.x_label, fontsize=12)
-        ax2.set_ylabel("Composition (xB)", fontsize=12)
-        ax2.set_title("Phase Compositions", fontsize=14, pad=10)
-        ax2.legend(loc='center left', bbox_to_anchor=(1.0, 0.5))
+        ax2.set_xlabel(self.x_label, fontsize=label_fontsize)
+        ax2.set_ylabel(f"Composition ({self.composition_label})", fontsize=label_fontsize)
+        ax2.set_title("Phase Compositions", fontsize=title_fontsize, pad=10)
+        ax2.legend(loc='center left', bbox_to_anchor=(1.0, 0.5), fontsize=label_fontsize)
+        ax2.tick_params(axis='both', labelsize=tick_fontsize)
         ax2.grid(True, linestyle='--', alpha=0.6)
         ax2.set_ylim(-0.05, 1.05)
         
@@ -181,6 +190,10 @@ class PhaseSlicePlotter:
 if __name__ == "__main__":
     script_dir = os.path.dirname(os.path.abspath(__file__))
     
+    print("Enter the material names for the plot labels.")
+    material_a = input("Material A name (e.g. Cu): ").strip() or "A"
+    material_b = input("Material B name (e.g. Ni): ").strip() or "B"
+    
     print("Opening file dialog to select the data file...")
     target_file = None
     try:
@@ -203,7 +216,9 @@ if __name__ == "__main__":
             file_name=target_file, 
             independent_var='composition', 
             constant_val=800, 
-            show_transitions=True
+            show_transitions=True,
+            material_a=material_a,
+            material_b=material_b,
         )
         
     else:
